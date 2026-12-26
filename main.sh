@@ -6,6 +6,7 @@
 #  - Desktop notification (DBus orqali)
 #  - Log tozalash: 5 kundan eski qatorlar avtomatik o'chiriladi
 #  - systemd journal: 5 kundan eski keraksiz yozuvlar tozalanadi
+#  - updatedb mavjud bo'lsa, locate bazasi kuniga bir marta yangilanadi
 #  - Har soatda cron orqali avtomatik ishlaydi
 #  - Monitor: notification tugmasini bosganda logni ochadi
 #
@@ -17,15 +18,27 @@ set -euo pipefail
 # ─── RANGLAR ─────────────────────────────────────────────────
 GREEN='\033[0;32m'; RED='\033[0;31m'; YELLOW='\033[1;33m'
 CYAN='\033[0;36m'; NC='\033[0m'
+BOLD='\033[1m'; DIM='\033[2m'
+if [ ! -t 1 ] || [ -n "${NO_COLOR:-}" ]; then
+    GREEN=''; RED=''; YELLOW=''; CYAN=''; NC=''; BOLD=''; DIM=''
+fi
 info()    { echo -e "${CYAN}[ℹ]${NC}  $*"; }
 success() { echo -e "${GREEN}[✅]${NC} $*"; }
 warning() { echo -e "${YELLOW}[⚠]${NC}  $*"; }
 die()     { echo -e "${RED}[❌]${NC} $*" >&2; exit 1; }
 
+banner() {
+    printf '\n%s%s  AUTO APT UPDATE%s\n' "$BOLD" "$CYAN" "$NC"
+    printf '  Yangilash  •  Disk nazorati  •  Xavfsizlik auditi\n'
+    printf '  %s━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━%s\n\n' "$DIM" "$NC"
+}
+step() { printf '\n%s%s  [%s/5] %s%s\n' "$BOLD" "$CYAN" "$1" "$2" "$NC"; }
+
 # ─── LOADER (spinner) ─────────────────────────────────────────
 _spin_pid=""
 spinner_start() {
     local msg="$1"
+    if [ ! -t 1 ]; then info "$msg"; return; fi
     local frames=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
     (
         local i=0
@@ -46,6 +59,8 @@ spinner_stop() {
     printf "\r\033[2K"
 }
 
+trap 'spinner_stop' EXIT
+
 # ─── XAVFSIZLIK TEKSHIRUVLARI ────────────────────────────────
 
 # [SEC-1] Root sifatida ishga tushirilmasin
@@ -64,6 +79,9 @@ MIN_FREE_DISK_MB=500
 LOG_FILE="/var/log/apt-cron.log"
 LOG_MAX_DAYS=5
 SCRIPT_PATH="/usr/local/bin/apt-update-notify.sh"
+SECURITY_SCRIPT_PATH="/usr/local/bin/apt-security-audit.sh"
+SOURCE_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+[ -f "$SOURCE_DIR/security-audit.sh" ] || die "security-audit.sh topilmadi: $SOURCE_DIR"
 USER_FILE="/etc/apt-update-user.txt"
 MONITOR_SCRIPT="$HOME/.local/bin/apt-notify-monitor.sh"
 AUTOSTART_DIR="$HOME/.config/autostart"
@@ -76,21 +94,24 @@ if [[ ! "$DEFAULT_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
 fi
 
 # ─── 1. ZARUR PAKETLARNI O'RNATISH ───────────────────────────
-info "Zarur paketlar tekshirilmoqda..."
-NEEDED_PKGS=(libnotify-bin dbus-x11 dbus-user-session gzip xterm)
+banner
+step 1 "Kerakli paketlar"
+info "Paketlar tekshirilmoqda..."
+NEEDED_PKGS=(libnotify-bin dbus-x11 dbus-user-session gzip xterm lynis chkrootkit rkhunter clamav clamav-freshclam aide)
 MISSING=()
 for pkg in "${NEEDED_PKGS[@]}"; do
     dpkg -s "$pkg" &>/dev/null || MISSING+=("$pkg")
 done
 if [ ${#MISSING[@]} -gt 0 ]; then
-    spinner_start "O'rnatilmoqda: ${MISSING[*]} ..."
+    info "O‘rnatiladi: ${MISSING[*]}"
+    info "Paketlar yuklanmoqda; sudo parol so‘rashi mumkin."
     sudo apt-get update -qq
-    sudo apt-get install -y "${MISSING[@]}" -qq
-    spinner_stop
+    sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y "${MISSING[@]}" -qq
 fi
 success "Paketlar tayyor."
 
 # ─── 2. FOYDALANUVCHI NOMINI SAQLASH ────────────────────────
+step 2 "Foydalanuvchi va xizmatlar"
 info "Foydalanuvchi: $DEFAULT_USER"
 echo "$DEFAULT_USER" | sudo tee "$USER_FILE" > /dev/null
 # [SEC-4] USER_FILE faqat root yoza/o'qiy olsin
@@ -262,6 +283,46 @@ cleanup_cache() {
     fi
 }
 
+# ── locate bazasini yangilash ─────────────────────────────────
+update_locate_db() {
+    if ! command -v updatedb &>/dev/null; then
+        log "ℹ updatedb topilmadi; locate bazasini yangilash o'tkazib yuborildi."
+        return
+    fi
+
+    local state_dir="/var/lib/apt-update-notify"
+    local stamp="$state_dir/updatedb-success" now last=0
+    now=$(date +%s)
+    if [ -f "$stamp" ]; then
+        last=$(stat -c %Y "$stamp" 2>/dev/null || echo 0)
+    fi
+    if [ "$last" -le "$now" ] && [ $((now - last)) -lt 86400 ]; then
+        return
+    fi
+
+    log "🔎 locate bazasi yangilanmoqda..."
+    if updatedb >> "$LOG_FILE" 2>&1; then
+        if mkdir -p "$state_dir" && touch "$stamp"; then
+            log "✅ locate bazasi yangilandi."
+        else
+            log "⚠ locate bazasi yangilandi, ammo vaqt belgisi saqlanmadi."
+        fi
+    else
+        log "⚠ updatedb bajarilmadi; keyingi ishga tushishda qayta uriniladi."
+    fi
+}
+
+# ── Disk va yirik paketlar hisoboti (faqat o'qish) ────────────
+disk_report() {
+    log "💾 Disk bo'limlari (ishlatilgan/bo'sh):"
+    df -h / /usr /var 2>&1 | tee -a "$LOG_FILE" > /dev/null
+    log "📦 O'rnatilgan eng yirik 20 ta APT paketi (taxminiy KiB):"
+    dpkg-query -W -f='${db:Status-Status}\t${Installed-Size}\t${binary:Package}\n' 2>/dev/null |
+        awk -F '\t' '$1 == "installed" && $2 ~ /^[0-9]+$/ {print $2 " KiB\t" $3}' |
+        sort -rn | head -n 20 >> "$LOG_FILE"
+    log "ℹ Hajmlar paket metama'lumotlariga asoslanadi; foydalanish chastotasini ko'rsatmaydi."
+}
+
 # ── Xavfsizlik patch hisoboti ─────────────────────────────────
 security_count() {
     local raw n
@@ -291,6 +352,8 @@ FLATPAK_COUNT=$(run_flatpak)
 SNAP_COUNT=$(run_snap)
 
 cleanup_cache
+update_locate_db
+disk_report
 
 TIMESTAMP=$(date '+%H:%M:%S')
 MSG=""
@@ -337,16 +400,20 @@ sudo touch "$LOG_FILE"
 sudo chmod 644 "$LOG_FILE"
 sudo chown root:root "$LOG_FILE"
 
+sudo install -o root -g root -m 755 "$SOURCE_DIR/security-audit.sh" "$SECURITY_SCRIPT_PATH"
+
 # ─── 5. CRON JOB ─────────────────────────────────────────────
+step 3 "Avtomatik jadval"
 spinner_start "Cron job sozlanmoqda..."
 EXISTING_CRON=$(sudo crontab -l 2>/dev/null || true)
-NEW_CRON=$(echo "$EXISTING_CRON" | grep -v "apt-update-notify.sh" || true)
-printf '%s\n%s\n' "$NEW_CRON" "0 * * * * $SCRIPT_PATH" | \
+NEW_CRON=$(echo "$EXISTING_CRON" | grep -v -e "apt-update-notify.sh" -e "apt-security-audit.sh" || true)
+printf '%s\n%s\n%s\n' "$NEW_CRON" "0 * * * * $SCRIPT_PATH" "30 12 * * 1 $SECURITY_SCRIPT_PATH" | \
     grep -v '^[[:space:]]*$' | sudo crontab -
 spinner_stop
 success "Cron job qo'shildi: har soatda :00 da."
 
 # ─── 6. MONITOR SKRIPT ───────────────────────────────────────
+step 4 "Bildirishnomalar"
 spinner_start "Monitor skript yaratilmoqda..."
 mkdir -p "$HOME/.local/bin" "$AUTOSTART_DIR"
 
@@ -413,16 +480,19 @@ spinner_stop
 success "Autostart sozlandi."
 
 # ─── 8. XULOSA ───────────────────────────────────────────────
+step 5 "Tayyor"
 echo ""
 echo -e "${GREEN}══════════════════════════════════════════════${NC}"
 success "O'rnatish muvaffaqiyatli yakunlandi!"
 echo -e "${GREEN}══════════════════════════════════════════════${NC}"
 echo ""
 echo "  📌 Cron:     Har soatda  →  $SCRIPT_PATH"
+echo "  🔐 Audit:    Dushanba 12:30 → $SECURITY_SCRIPT_PATH"
 echo "  📋 Log:      tail -f $LOG_FILE"
 echo "  🔔 Monitor:  $MONITOR_SCRIPT"
 echo "  💾 Min disk: ${MIN_FREE_DISK_MB} MB"
 echo "  🧹 Log:      ${LOG_MAX_DAYS} kundan eski yozuvlar o'chiriladi (apt log + journal)"
+echo "  🔎 locate:   updatedb mavjud bo'lsa, kuniga bir marta yangilanadi"
 echo ""
 echo "  🧪 Sinab ko'rish: sudo $SCRIPT_PATH"
 echo ""

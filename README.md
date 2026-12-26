@@ -28,6 +28,8 @@ bash main.sh
 
 O‘rnatuvchi zarur paketlarni APT orqali o‘rnatadi, root cron jadvalini va grafik sessiya bildirishnomalari uchun monitorni sozlaydi. Xavfsizlik vositalari ham o‘rnatiladi: `lynis`, `chkrootkit`, `rkhunter`, `clamav`, `clamav-freshclam` va `aide`. Ularning paketlari o‘zlarining qo‘shimcha xizmatlari yoki jadvallarini ham sozlashi mumkin.
 
+O‘rnatish vaqtida terminalda joriy bosqich va mavjud bo‘lsa paket nomi ko‘rsatiladi. APT xatosi yuz bersa, uning to‘liq chiqishi chiqariladi. Ranglarni o‘chirish uchun `NO_COLOR=1 bash main.sh` dan foydalaning.
+
 Mavjud o‘rnatishni yangilash uchun loyiha katalogida `git pull` bajaring va `bash main.sh`ni qayta ishga tushiring. `security-audit.sh` fayli `main.sh` bilan bir katalogda bo‘lishi kerak.
 
 ## Xavfsizlik auditi

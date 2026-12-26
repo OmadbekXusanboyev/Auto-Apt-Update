@@ -16,9 +16,9 @@
 set -euo pipefail
 
 # ─── RANGLAR ─────────────────────────────────────────────────
-GREEN='\033[0;32m'; RED='\033[0;31m'; YELLOW='\033[1;33m'
-CYAN='\033[0;36m'; NC='\033[0m'
-BOLD='\033[1m'; DIM='\033[2m'
+GREEN=$'\033[0;32m'; RED=$'\033[0;31m'; YELLOW=$'\033[1;33m'
+CYAN=$'\033[0;36m'; NC=$'\033[0m'
+BOLD=$'\033[1m'; DIM=$'\033[2m'
 if [ ! -t 1 ] || [ -n "${NO_COLOR:-}" ]; then
     GREEN=''; RED=''; YELLOW=''; CYAN=''; NC=''; BOLD=''; DIM=''
 fi
@@ -28,9 +28,11 @@ warning() { echo -e "${YELLOW}[⚠]${NC}  $*"; }
 die()     { echo -e "${RED}[❌]${NC} $*" >&2; exit 1; }
 
 banner() {
-    printf '\n%s%s  AUTO APT UPDATE%s\n' "$BOLD" "$CYAN" "$NC"
-    printf '  Yangilash  •  Disk nazorati  •  Xavfsizlik auditi\n'
-    printf '  %s━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━%s\n\n' "$DIM" "$NC"
+    printf '\n%s%s  ╭──────────────────────────────────────────────╮%s\n' "$BOLD" "$CYAN" "$NC"
+    printf '%s%s  │  AUTO APT UPDATE                             │%s\n' "$BOLD" "$CYAN" "$NC"
+    printf '%s  │  Yangilash · Disk nazorati · Xavfsizlik      │%s\n' "$CYAN" "$NC"
+    printf '%s  ╰──────────────────────────────────────────────╯%s\n' "$CYAN" "$NC"
+    printf '  %sTizimga xizmat ko‘rsatish o‘rnatilmoqda%s\n' "$DIM" "$NC"
 }
 step() { printf '\n%s%s  [%s/5] %s%s\n' "$BOLD" "$CYAN" "$1" "$2" "$NC"; }
 
@@ -38,18 +40,52 @@ step() { printf '\n%s%s  [%s/5] %s%s\n' "$BOLD" "$CYAN" "$1" "$2" "$NC"; }
 _spin_pid=""
 spinner_start() {
     local msg="$1"
+    local progress_file="${2:-}"
     if [ ! -t 1 ]; then info "$msg"; return; fi
     local frames=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
     (
-        local i=0
+        local i=0 detail line width
+        width=$(tput cols 2>/dev/null || printf '80')
+        [[ "$width" =~ ^[0-9]+$ ]] || width=80
+        (( width > 1 )) || width=80
         while true; do
-            printf "\r${CYAN}[${frames[$i]}]${NC}  %s" "$msg"
+            detail=""
+            if [ -n "$progress_file" ] && [ -s "$progress_file" ]; then
+                detail=$(tail -n 30 "$progress_file" | awk '
+                    /^(Unpacking|Setting up|Preparing to unpack|Selecting previously unselected package|Get:)/ {line=$0}
+                    END {gsub(/[[:cntrl:]]/, "", line); if (line != "") print line}')
+            fi
+            line="$msg${detail:+ · $detail}"
+            printf '\r\033[2K%s%s%s  %s' "$CYAN" "${frames[$i]}" "$NC" "${line:0:width-4}"
             i=$(( (i+1) % ${#frames[@]} ))
             sleep 0.12
         done
     ) &
     _spin_pid=$!
     disown "$_spin_pid" 2>/dev/null || true
+}
+
+# APT chiqishi vaqtincha faylda saqlanadi; xato va ogohlantirishlar yashirilmaydi.
+run_with_progress() {
+    local label="$1" output rc
+    shift
+    output=$(mktemp "${TMPDIR:-/tmp}/apt-update-install.XXXXXX") || return 1
+    spinner_start "$label" "$output"
+    if "$@" >"$output" 2>&1; then
+        spinner_stop
+        success "$label — tayyor"
+        if grep -E '^(W:|E:|Err:)' "$output"; then
+            warning "Yuqoridagi APT ogohlantirishlarini tekshiring."
+        fi
+        rm -f -- "$output"
+    else
+        rc=$?
+        spinner_stop
+        warning "$label — xato (kod: $rc). Tafsilotlar:"
+        cat "$output" >&2
+        rm -f -- "$output"
+        return "$rc"
+    fi
 }
 spinner_stop() {
     [ -z "$_spin_pid" ] && return
@@ -102,11 +138,12 @@ MISSING=()
 for pkg in "${NEEDED_PKGS[@]}"; do
     dpkg -s "$pkg" &>/dev/null || MISSING+=("$pkg")
 done
+info "Davom etish uchun sudo ruxsati tekshiriladi."
+sudo -v || die "sudo ruxsati olinmadi."
 if [ ${#MISSING[@]} -gt 0 ]; then
     info "O‘rnatiladi: ${MISSING[*]}"
-    info "Paketlar yuklanmoqda; sudo parol so‘rashi mumkin."
-    sudo apt-get update -qq
-    sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y "${MISSING[@]}" -qq
+    run_with_progress "Paket ro‘yxati yangilanmoqda" sudo -n env LC_ALL=C apt-get update -qq
+    run_with_progress "Paketlar o‘rnatilmoqda" sudo -n env LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get -o Dpkg::Use-Pty=0 install -y "${MISSING[@]}" -qq
 fi
 success "Paketlar tayyor."
 

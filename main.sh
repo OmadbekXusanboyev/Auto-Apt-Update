@@ -5,7 +5,7 @@
 #  - Disk bo'sh joy tekshiruvi (yangilashdan oldin)
 #  - Desktop notification (DBus orqali)
 #  - Log tozalash: 5 kundan eski qatorlar avtomatik o'chiriladi
-#  - systemd journal: 5 kundan eski keraksiz yozuvlar tozalanadi
+#  - systemd journal saqlash sozlamalarini o‘zgartirmaydi
 #  - updatedb mavjud bo'lsa, locate bazasi kuniga bir marta yangilanadi
 #  - Har soatda cron orqali avtomatik ishlaydi
 #  - Monitor: notification tugmasini bosganda logni ochadi
@@ -113,7 +113,7 @@ command -v sudo &>/dev/null || die "sudo topilmadi."
 DEFAULT_USER="$(whoami)"   # root emasligi yuqorida tekshirildi
 MIN_FREE_DISK_MB=500
 LOG_FILE="/var/log/apt-cron.log"
-LOG_MAX_DAYS=5
+LOG_MAX_DAYS=30
 SCRIPT_PATH="/usr/local/bin/apt-update-notify.sh"
 SECURITY_SCRIPT_PATH="/usr/local/bin/apt-security-audit.sh"
 SOURCE_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -146,6 +146,17 @@ if [ ${#MISSING[@]} -gt 0 ]; then
     run_with_progress "Paketlar o‘rnatilmoqda" sudo -n env LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get -o Dpkg::Use-Pty=0 install -y "${MISSING[@]}" -qq
 fi
 success "Paketlar tayyor."
+if command -v systemctl &>/dev/null && [ -d /run/systemd/system ]; then
+    if run_with_progress "ClamAV imzo yangilash xizmati" sudo -n systemctl enable --now clamav-freshclam; then
+        if ! systemctl is-active --quiet clamav-freshclam; then
+            warning "ClamAV xizmati faol emas: systemctl status clamav-freshclam"
+        fi
+    else
+        warning "ClamAV xizmatini qo'lda tekshiring: sudo systemctl enable --now clamav-freshclam"
+    fi
+else
+    warning "systemd topilmadi; ClamAV imzo yangilanishini qo'lda sozlang."
+fi
 
 # ─── 2. FOYDALANUVCHI NOMINI SAQLASH ────────────────────────
 step 2 "Foydalanuvchi va xizmatlar"
@@ -164,7 +175,7 @@ sudo tee "$SCRIPT_PATH" > /dev/null <<'EOF'
 set -uo pipefail
 
 LOG_FILE="/var/log/apt-cron.log"
-LOG_MAX_DAYS=5
+LOG_MAX_DAYS=30
 MIN_FREE_DISK_MB=500
 USER_FILE="/etc/apt-update-user.txt"
 
@@ -203,7 +214,7 @@ notify() {
     bus_path="/run/user/$user_id/bus"
     # [SEC-7] DBus socket mavjudligini tekshirish
     if [ -S "$bus_path" ]; then
-        sudo -u "$user_name" env \
+        if sudo -u "$user_name" env \
             DISPLAY=:0 \
             DBUS_SESSION_BUS_ADDRESS="unix:path=$bus_path" \
             gdbus call --session \
@@ -211,8 +222,11 @@ notify() {
             --object-path /org/freedesktop/Notifications \
             --method org.freedesktop.Notifications.Notify \
             "APT Updater" 0 "$icon" "$title" "$body" \
-            "[$actions]" "{}" 12000 > /dev/null 2>&1 || true
-        log "🔔 Notification: $title"
+            "[$actions]" "{}" 12000 > /dev/null 2>&1; then
+            log "🔔 Notification yuborildi: $title"
+        else
+            log "⚠ Notification yuborilmadi: $title"
+        fi
     else
         log "⚠ DBus topilmadi ($user_name) — notification chiqarilmadi."
     fi
@@ -237,86 +251,85 @@ log_cleanup() {
 
 # ── Disk bo'sh joyini tekshirish ─────────────────────────────
 check_disk() {
-    local free_mb
-    free_mb=$(df /usr --output=avail -BM | tail -1 | tr -d 'M ')
-    # [SEC-9] Faqat raqam — df chiqishida kutilmagan belgi bo'lsa xavfsiz
-    free_mb="${free_mb//[^0-9]/}"
-    free_mb="${free_mb:-0}"
-    log "💾 Bo'sh disk joyi: ${free_mb} MB"
-    if [ "$free_mb" -lt "$MIN_FREE_DISK_MB" ]; then
-        log "⛔ Disk joyi yetarli emas! Yangilash bekor qilindi."
-        notify "⛔ Disk joyi yetarli emas" \
-               "Bo'sh joy: ${free_mb} MB (kerak: ${MIN_FREE_DISK_MB} MB)" \
-               "dialog-error"
-        exit 1
-    fi
+    local path free_mb
+    for path in /usr /var; do
+        free_mb=$(df "$path" --output=avail -BM | tail -1 | tr -d 'M ')
+        free_mb="${free_mb//[^0-9]/}"
+        free_mb="${free_mb:-0}"
+        log "💾 $path: bo'sh joy ${free_mb} MB"
+        if [ "$free_mb" -lt "$MIN_FREE_DISK_MB" ]; then
+            log "⛔ $path uchun disk joyi yetarli emas!"
+            notify "⛔ Disk joyi yetarli emas" "$path: ${free_mb} MB" "dialog-error"
+            exit 1
+        fi
+    done
 }
 
-# ── Xavfsiz son yordamchisi ───────────────────────────────────
-safe_count() {
-    local val="${1//[^0-9]/}"
-    echo "${val:-0}"
-}
-
-# ── APT yangilash ─────────────────────────────────────────────
+# Natijalar global o'zgaruvchilarda: buyruq almashtirish exit kodini yashirmaydi.
+APT_STATE=ok
+APT_UPGRADED=unknown
+APT_PENDING=unknown
+APT_DETAIL=""
+FLATPAK_STATE=skip
+SNAP_STATE=skip
 run_apt() {
-    log "─── APT yangilanishlar tekshirilmoqda ───"
-    apt-get update -qq 2>&1 | tee -a "$LOG_FILE" > /dev/null
-
-    local raw count
-    raw=$(apt list --upgradable 2>/dev/null) || raw=""
-    count=$(safe_count "$(echo "$raw" | awk '/^Listing/{next} NF{c++} END{print c+0}')")
-
-    if [ "$count" -gt 0 ]; then
-        log "📦 $count ta APT paketi yangilanmoqda..."
-        # [SEC-10] DEBIAN_FRONTEND=noninteractive — interaktiv so'rov yo'q
-        DEBIAN_FRONTEND=noninteractive apt-get dist-upgrade -y \
-            -o Dpkg::Options::="--force-confold" \
-            2>&1 | tee -a "$LOG_FILE" > /dev/null
-        apt-get autoremove -y 2>&1 | tee -a "$LOG_FILE" > /dev/null
-        apt-get autoclean   2>&1 | tee -a "$LOG_FILE" > /dev/null
-        log "✅ APT: $count ta paket yangilandi."
-    else
-        log "ℹ APT: Yangilanish yo'q."
+    local output raw summary
+    output=$(mktemp /tmp/apt-update-result.XXXXXX) || { APT_STATE=error; APT_DETAIL="vaqtinchalik fayl yaratilmadi"; return; }
+    log "─── APT paket ro'yxati yangilanmoqda ───"
+    if ! LC_ALL=C apt-get -o APT::Update::Error-Mode=any update -qq >"$output" 2>&1; then
+        cat "$output" >> "$LOG_FILE"
+        APT_STATE=error; APT_DETAIL="Paket ro'yxatini yangilashda xato (tarmoq yoki repozitoriy)"
+        log "⛔ APT: $APT_DETAIL; eskirgan ro'yxat bilan yangilanmaydi."
+        rm -f "$output"; return
     fi
-    echo "$count"
+    cat "$output" >> "$LOG_FILE"
+    # Ba'zi APT versiyalari qisman xatoda nol qaytarishi mumkin.
+    if grep -Eq '^(W:|E:|Err:)' "$output"; then
+        APT_STATE=error; APT_DETAIL="APT ro'yxatida ogohlantirish; logni tekshiring"
+        log "⚠ APT: $APT_DETAIL; yangilash o'tkazib yuborildi."
+        rm -f "$output"; return
+    fi
+    log "─── APT yangilanmoqda (paket o'chirish taqiqlangan) ───"
+    if ! LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get dist-upgrade -y --no-remove \
+        -o Dpkg::Options::="--force-confold" >"$output" 2>&1; then
+        cat "$output" >> "$LOG_FILE"
+        APT_STATE=error; APT_DETAIL="Yangilash bajarilmadi yoki paket o'chirish talab qilindi"
+        log "⛔ APT: $APT_DETAIL; logni tekshiring."
+        rm -f "$output"; return
+    fi
+    cat "$output" >> "$LOG_FILE"
+    summary=$(sed -nE 's/^([0-9]+) upgraded, .*$/\1/p; s/^Upgrading: *([0-9]+),.*$/\1/p' "$output" | tail -1)
+    if [[ "$summary" =~ ^[0-9]+$ ]]; then APT_UPGRADED="$summary"; fi
+    if raw=$(LC_ALL=C apt list --upgradable 2>>"$LOG_FILE"); then
+        APT_PENDING=$(printf '%s\n' "$raw" | awk '/^Listing/{next} NF{c++} END{print c+0}')
+    fi
+    if [ "$APT_PENDING" = unknown ] || [ "$APT_UPGRADED" = unknown ]; then
+        APT_STATE=warning; APT_DETAIL="Natija to'liq aniqlanmadi; logni tekshiring"
+    elif [ "$APT_PENDING" -gt 0 ]; then
+        APT_STATE=warning; APT_DETAIL="$APT_PENDING ta paket yangilanmay qoldi; hold va bog'liqliklarni tekshiring"
+        log "⚠ APT: $APT_DETAIL"
+        apt-mark showhold >> "$LOG_FILE" 2>&1 || true
+    fi
+    log "ℹ APT: yangilangan: $APT_UPGRADED; qolgan: $APT_PENDING."
+    rm -f "$output"
 }
 
-# ── Flatpak yangilash ─────────────────────────────────────────
 run_flatpak() {
-    if ! command -v flatpak &>/dev/null; then
-        echo "skip"; return
+    command -v flatpak &>/dev/null || return
+    log "─── Flatpak tizim yangilanishlari ───"
+    if flatpak update --system -y >> "$LOG_FILE" 2>&1; then
+        FLATPAK_STATE=ok
+    else
+        FLATPAK_STATE=error; log "⛔ Flatpak: yangilash xatosi."
     fi
-    log "─── Flatpak yangilanmoqda ───"
-    local raw count
-    raw=$(flatpak remote-ls --updates 2>/dev/null) || raw=""
-    count=$(safe_count "$(echo "$raw" | awk 'NF{c++} END{print c+0}')")
-    # [SEC-11] --system: root cron uchun to'g'ri flag
-    flatpak update --system -y 2>&1 | tee -a "$LOG_FILE" > /dev/null || true
-    log "✅ Flatpak: $count ta yangilandi."
-    echo "$count"
 }
-
-# ── Snap yangilash ────────────────────────────────────────────
 run_snap() {
-    if ! command -v snap &>/dev/null; then
-        echo "skip"; return
-    fi
-    log "─── Snap yangilanmoqda ───"
-    local raw count
-    raw=$(snap refresh --list 2>/dev/null) || raw=""
-    count=$(safe_count "$(echo "$raw" | awk 'NR>1 && NF{c++} END{print c+0}')")
-    snap refresh 2>&1 | tee -a "$LOG_FILE" > /dev/null || true
-    log "✅ Snap: $count ta yangilandi."
-    echo "$count"
-}
-
-# ── Keraksiz cache/log tozalash (faqat eskirgan, xavfsiz qismlar) ─
-cleanup_cache() {
-    # systemd journal: faqat LOG_MAX_DAYS kundan eski yozuvlar o'chadi
-    if command -v journalctl &>/dev/null; then
-        journalctl --vacuum-time="${LOG_MAX_DAYS}d" 2>&1 | tee -a "$LOG_FILE" > /dev/null || true
-        log "🧹 Journal: ${LOG_MAX_DAYS} kundan eski yozuvlar tozalandi."
+    command -v snap &>/dev/null || return
+    log "─── Snap yangilanishlari ───"
+    if snap refresh >> "$LOG_FILE" 2>&1; then
+        SNAP_STATE=ok
+    else
+        SNAP_STATE=error; log "⛔ Snap: yangilash xatosi."
     fi
 }
 
@@ -352,20 +365,12 @@ update_locate_db() {
 # ── Disk va yirik paketlar hisoboti (faqat o'qish) ────────────
 disk_report() {
     log "💾 Disk bo'limlari (ishlatilgan/bo'sh):"
-    df -h / /usr /var 2>&1 | tee -a "$LOG_FILE" > /dev/null
+    df -h / /usr /var 2>&1 | awk 'NR == 1 || !seen[$NF]++' >> "$LOG_FILE"
     log "📦 O'rnatilgan eng yirik 20 ta APT paketi (taxminiy KiB):"
     dpkg-query -W -f='${db:Status-Status}\t${Installed-Size}\t${binary:Package}\n' 2>/dev/null |
         awk -F '\t' '$1 == "installed" && $2 ~ /^[0-9]+$/ {print $2 " KiB\t" $3}' |
         sort -rn | head -n 20 >> "$LOG_FILE"
     log "ℹ Hajmlar paket metama'lumotlariga asoslanadi; foydalanish chastotasini ko'rsatmaydi."
-}
-
-# ── Xavfsizlik patch hisoboti ─────────────────────────────────
-security_count() {
-    local raw n
-    raw=$(apt list --upgradable 2>/dev/null) || raw=""
-    n=$(safe_count "$(echo "$raw" | awk 'tolower($0) ~ /security/{c++} END{print c+0}')")
-    echo "$n"
 }
 
 # ═══════════════════════════════════════════════════════════════
@@ -378,48 +383,29 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
+# Bir vaqtning o'zida faqat bir yangilash sessiyasi ishlasin.
+exec 8>/run/lock/apt-update-notify.lock
+flock -n 8 || exit 0
 log "══════════ Yangilash sessiyasi boshlandi ══════════"
-
 log_cleanup
 check_disk
-
-SEC=$(security_count)
-APT_COUNT=$(run_apt)
-FLATPAK_COUNT=$(run_flatpak)
-SNAP_COUNT=$(run_snap)
-
-cleanup_cache
+run_apt
+run_flatpak
+run_snap
 update_locate_db
 disk_report
 
 TIMESTAMP=$(date '+%H:%M:%S')
-MSG=""
-
-if [ "$APT_COUNT" -gt 0 ]; then
-    MSG+="📦 APT: ${APT_COUNT} ta paket yangilandi\n"
+MSG="APT: yangilangan $APT_UPGRADED; qolgan $APT_PENDING"
+[ -z "$APT_DETAIL" ] || MSG+=$'\n'"$APT_DETAIL"
+[ "$FLATPAK_STATE" != error ] || MSG+=$'\n'"Flatpak: yangilashda xato"
+[ "$SNAP_STATE" != error ] || MSG+=$'\n'"Snap: yangilashda xato"
+if [ "$APT_STATE" = error ] || [ "$FLATPAK_STATE" = error ] || [ "$SNAP_STATE" = error ]; then
+    notify "⛔ Yangilashda xato — $TIMESTAMP" "$MSG" "dialog-error" "'open_log', '📋 Logni ochish'"
+elif [ "$APT_STATE" = warning ]; then
+    notify "⚠ Yangilash: tekshirish kerak — $TIMESTAMP" "$MSG" "dialog-warning" "'open_log', '📋 Logni ochish'"
 else
-    MSG+="📦 APT: Yangilanish yo'q\n"
-fi
-[ "$FLATPAK_COUNT" != "skip" ] && [ "$FLATPAK_COUNT" -gt 0 ] && \
-    MSG+="🖥  Flatpak: ${FLATPAK_COUNT} ta yangilandi\n"
-[ "$SNAP_COUNT" != "skip" ] && [ "$SNAP_COUNT" -gt 0 ] && \
-    MSG+="⚙️  Snap: ${SNAP_COUNT} ta yangilandi\n"
-[ "$SEC" -gt 0 ] && MSG+="🔐 Xavfsizlik: ${SEC} ta patch\n"
-
-FINAL_MSG=$(printf "%b" "$MSG" | sed '/^[[:space:]]*$/d')
-
-if [ "$APT_COUNT" -gt 0 ] || \
-   { [ "$FLATPAK_COUNT" != "skip" ] && [ "$FLATPAK_COUNT" -gt 0 ]; } || \
-   { [ "$SNAP_COUNT"    != "skip" ] && [ "$SNAP_COUNT"    -gt 0 ]; }; then
-    notify "✅ Yangilash yakunlandi — $TIMESTAMP" \
-           "$FINAL_MSG" \
-           "software-update-available" \
-           "'open_log', '📋 Logni ochish'"
-else
-    notify "ℹ Tekshirildi — $TIMESTAMP" \
-           "Hech qanday yangilanish topilmadi." \
-           "dialog-information" \
-           "'open_log', '📋 Logni ochish'"
+    notify "ℹ Yangilash tekshirildi — $TIMESTAMP" "$MSG" "dialog-information" "'open_log', '📋 Logni ochish'"
 fi
 
 log "══════════ Sessiya yakunlandi ══════════"
@@ -528,7 +514,7 @@ echo "  🔐 Audit:    Dushanba 12:30 → $SECURITY_SCRIPT_PATH"
 echo "  📋 Log:      tail -f $LOG_FILE"
 echo "  🔔 Monitor:  $MONITOR_SCRIPT"
 echo "  💾 Min disk: ${MIN_FREE_DISK_MB} MB"
-echo "  🧹 Log:      ${LOG_MAX_DAYS} kundan eski yozuvlar o'chiriladi (apt log + journal)"
+echo "  🧹 Log:      loyiha logi ${LOG_MAX_DAYS} kun saqlanadi; journal sozlamasi o‘zgarmaydi"
 echo "  🔎 locate:   updatedb mavjud bo'lsa, kuniga bir marta yangilanadi"
 echo ""
 echo "  🧪 Sinab ko'rish: sudo $SCRIPT_PATH"

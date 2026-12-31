@@ -75,6 +75,19 @@ run_tool chkrootkit chkrootkit
 run_tool rkhunter rkhunter --check --skip-keypress --nocolors
 # /home bilan chegaralanadi; boshqa fayl tizimlariga va simvolli havolalarga o'tmaydi.
 # Virus bazasi clamav-freshclam tomonidan yangilanadi; fayllar o'chirilmaydi.
+daily_db=""
+for candidate in /var/lib/clamav/daily.cvd /var/lib/clamav/daily.cld; do
+    if [ -f "$candidate" ] && { [ -z "$daily_db" ] || [ "$candidate" -nt "$daily_db" ]; }; then
+        daily_db="$candidate"
+    fi
+done
+if [ -z "$daily_db" ]; then
+    summary+="ClamAV: virus bazasi topilmadi"$'\n'
+    failed=1
+elif [ -n "$(find "$daily_db" -mtime +2 -print 2>/dev/null)" ]; then
+    summary+="ClamAV: virus bazasi 3 kundan eski; freshclam tekshirilsin"$'\n'
+    issues=1
+fi
 run_tool ClamAV clamscan --recursive --infected --cross-fs=no --follow-dir-symlinks=0 --follow-file-symlinks=0 /home
 # AIDE dastlabki ishonchli bazani administrator yaratgandan keyin ishlaydi.
 if command -v aide.wrapper >/dev/null 2>&1; then

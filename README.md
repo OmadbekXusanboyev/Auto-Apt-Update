@@ -7,7 +7,7 @@
 
 | Vazifa | Ishlash tartibi |
 | --- | --- |
-| APT | Har soatda yangilanishlarni tekshiradi. Paket o‘chirish talab qilinsa, avtomatik yangilashni to‘xtatadi. |
+| APT | Tarmoq har 5 daqiqada tekshiriladi; onlayn holatda yangilanish odatda ko‘pi bilan soatiga bir marta bajariladi. Paket o‘chirish talab qilinsa, avtomatik yangilash to‘xtaydi. |
 | Flatpak va Snap | O‘rnatilgan bo‘lsa, yangilashga urinadi. |
 | Disk | Yangilashdan avval bo‘sh joyni tekshiradi; bo‘limlar va hajmi eng katta 20 ta APT paketi haqida log yozadi. |
 | Locate | `updatedb` mavjud bo‘lsa, bazani kuniga bir marta yangilaydi. |
@@ -17,6 +17,8 @@
 Paket hajmlari taxminiy bo‘lib, dasturning qanchalik ishlatilishini ko‘rsatmaydi. Skript `autoremove`ni avtomatik bajarmaydi va `dist-upgrade`ni `--no-remove` bilan ishlatadi. APT o‘chirish kerakligini bildirsa, logni ko‘rib qo‘lda qaror qabul qiling.
 
 APT paket ro‘yxatini yangilashda xato yoki ogohlantirish bo‘lsa, eski ro‘yxat bilan yangilash bajarilmaydi. Bildirishnomada haqiqatan yangilangan va hali qolgan paketlar alohida ko‘rsatiladi; aniqlab bo‘lmaydigan natija xato yoki ogohlantirish sifatida beriladi. `hold` holatidagi paketlar avtomatik o‘zgartirilmaydi.
+
+Internet yo‘q deb aniqlansa, yangilash va uning xato bildirishnomasi o‘tkazib yuboriladi. Aloqa qaytganidan keyin navbatdagi 5 daqiqalik tekshiruvda qayta uriniladi. NetworkManager bo‘lsa, uning tarmoq holati ishlatiladi; u internetni cheklangan deb noto‘g‘ri ko‘rsatsa, tekshiruv kechikishi mumkin. Aniqlab bo‘lmaydigan tarmoq holatida APT xatolari tekshiriladi. Bir xil bildirishnoma takror yuborilmaydi, holat o‘zgarsa yana xabar beriladi.
 
 ## O‘rnatish
 

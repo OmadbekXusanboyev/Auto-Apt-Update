@@ -7,7 +7,7 @@
 #  - Log tozalash: 5 kundan eski qatorlar avtomatik o'chiriladi
 #  - systemd journal saqlash sozlamalarini o‘zgartirmaydi
 #  - updatedb mavjud bo'lsa, locate bazasi kuniga bir marta yangilanadi
-#  - Har soatda cron orqali avtomatik ishlaydi
+#  - Tarmoq qaytgach avtomatik tekshiradi; muvaffaqiyatli sessiyalar orasida 1 soat
 #  - Monitor: notification tugmasini bosganda logni ochadi
 #
 #  ISHLATISH: bash main.sh   (sudo kerak emas)
@@ -178,6 +178,7 @@ LOG_FILE="/var/log/apt-cron.log"
 LOG_MAX_DAYS=30
 MIN_FREE_DISK_MB=500
 USER_FILE="/etc/apt-update-user.txt"
+STATE_DIR="/var/lib/apt-update-notify"
 
 # ── Log yozish ───────────────────────────────────────────────
 log() {
@@ -226,9 +227,42 @@ notify() {
             log "🔔 Notification yuborildi: $title"
         else
             log "⚠ Notification yuborilmadi: $title"
+            return 1
         fi
     else
         log "⚠ DBus topilmadi ($user_name) — notification chiqarilmadi."
+        return 1
+    fi
+}
+
+# NetworkManager mavjud bo'lsa, uning bog'lanish holatidan foydalanamiz.
+# Tarmoqni aniqlab bo'lmasa, APT haqiqiy xatoni o'zi tekshiradi.
+network_available() {
+    local state connectivity
+    if command -v nmcli >/dev/null 2>&1; then
+        state=$(LC_ALL=C nmcli -t -f STATE general 2>/dev/null || true)
+        case "$state" in
+            disconnected|disconnecting|asleep|connecting) return 1 ;;
+            connected*)
+                connectivity=$(LC_ALL=C nmcli networking connectivity 2>/dev/null || true)
+                case "$connectivity" in none|limited|portal) return 1 ;; esac
+                return 0 ;;
+        esac
+    fi
+    if command -v ip >/dev/null 2>&1; then
+        ip -4 route show default 2>/dev/null | grep -q . && return 0
+        ip -6 route show default 2>/dev/null | grep -q . && return 0
+        return 1
+    fi
+    return 0
+}
+
+notify_changed() {
+    local key="$1" title="$2" body="$3" icon="$4" previous=""
+    [ ! -r "$STATE_DIR/last-notification" ] || IFS= read -r previous < "$STATE_DIR/last-notification" || true
+    [ "$previous" != "$key" ] || return 0
+    if notify "$title" "$body" "$icon" "'open_log', '📋 Logni ochish'"; then
+        printf '%s\n' "$key" > "$STATE_DIR/last-notification"
     fi
 }
 
@@ -386,26 +420,50 @@ fi
 # Bir vaqtning o'zida faqat bir yangilash sessiyasi ishlasin.
 exec 8>/run/lock/apt-update-notify.lock
 flock -n 8 || exit 0
+mkdir -p "$STATE_DIR" || exit 1
+# Oflayn paytda APT, Flatpak, Snap va bildirishnomalarni ishga tushirmang.
+if ! network_available; then
+    touch "$STATE_DIR/was-offline"
+    exit 0
+fi
+reconnected=0
+if [ -f "$STATE_DIR/was-offline" ]; then
+    reconnected=1
+    rm -f "$STATE_DIR/was-offline"
+fi
+LAST_CHECK="$STATE_DIR/last-update-check"
+if [ "$reconnected" -eq 0 ] && [ -f "$LAST_CHECK" ]; then
+    now=$(date +%s)
+    last=$(stat -c %Y "$LAST_CHECK" 2>/dev/null || echo 0)
+    if [ "$last" -le "$now" ] && [ $((now - last)) -lt 3600 ]; then
+        exit 0
+    fi
+fi
 log "══════════ Yangilash sessiyasi boshlandi ══════════"
 log_cleanup
 check_disk
 run_apt
 run_flatpak
 run_snap
+[ "$APT_STATE" = error ] || touch "$LAST_CHECK"
 update_locate_db
 disk_report
 
 TIMESTAMP=$(date '+%H:%M:%S')
-MSG="APT: yangilangan $APT_UPGRADED; qolgan $APT_PENDING"
+if [ "$APT_UPGRADED" = unknown ] && [ "$APT_PENDING" = unknown ]; then
+    MSG="APT: yangilash natijasi aniqlanmadi"
+else
+    MSG="APT: yangilangan $APT_UPGRADED; qolgan $APT_PENDING"
+fi
 [ -z "$APT_DETAIL" ] || MSG+=$'\n'"$APT_DETAIL"
 [ "$FLATPAK_STATE" != error ] || MSG+=$'\n'"Flatpak: yangilashda xato"
 [ "$SNAP_STATE" != error ] || MSG+=$'\n'"Snap: yangilashda xato"
 if [ "$APT_STATE" = error ] || [ "$FLATPAK_STATE" = error ] || [ "$SNAP_STATE" = error ]; then
-    notify "⛔ Yangilashda xato — $TIMESTAMP" "$MSG" "dialog-error" "'open_log', '📋 Logni ochish'"
+    notify_changed "error|$APT_DETAIL|$FLATPAK_STATE|$SNAP_STATE" "⛔ Yangilashda xato — $TIMESTAMP" "$MSG" "dialog-error"
 elif [ "$APT_STATE" = warning ]; then
-    notify "⚠ Yangilash: tekshirish kerak — $TIMESTAMP" "$MSG" "dialog-warning" "'open_log', '📋 Logni ochish'"
+    notify_changed "warning|$APT_DETAIL" "⚠ Yangilash: tekshirish kerak — $TIMESTAMP" "$MSG" "dialog-warning"
 else
-    notify "ℹ Yangilash tekshirildi — $TIMESTAMP" "$MSG" "dialog-information" "'open_log', '📋 Logni ochish'"
+    notify_changed "ok|$APT_UPGRADED|$APT_PENDING" "ℹ Yangilash tekshirildi — $TIMESTAMP" "$MSG" "dialog-information"
 fi
 
 log "══════════ Sessiya yakunlandi ══════════"
@@ -430,10 +488,10 @@ step 3 "Avtomatik jadval"
 spinner_start "Cron job sozlanmoqda..."
 EXISTING_CRON=$(sudo crontab -l 2>/dev/null || true)
 NEW_CRON=$(echo "$EXISTING_CRON" | grep -v -e "apt-update-notify.sh" -e "apt-security-audit.sh" || true)
-printf '%s\n%s\n%s\n' "$NEW_CRON" "0 * * * * $SCRIPT_PATH" "30 12 * * 1 $SECURITY_SCRIPT_PATH" | \
+printf '%s\n%s\n%s\n' "$NEW_CRON" "*/5 * * * * $SCRIPT_PATH" "30 12 * * 1 $SECURITY_SCRIPT_PATH" | \
     grep -v '^[[:space:]]*$' | sudo crontab -
 spinner_stop
-success "Cron job qo'shildi: har soatda :00 da."
+success "Cron job qo'shildi: tarmoq har 5 daqiqada tekshiriladi."
 
 # ─── 6. MONITOR SKRIPT ───────────────────────────────────────
 step 4 "Bildirishnomalar"
@@ -509,7 +567,7 @@ echo -e "${GREEN}═════════════════════
 success "O'rnatish muvaffaqiyatli yakunlandi!"
 echo -e "${GREEN}══════════════════════════════════════════════${NC}"
 echo ""
-echo "  📌 Cron:     Har soatda  →  $SCRIPT_PATH"
+echo "  📌 Cron:     Tarmoq har 5 daqiqada; yangilash ko‘pi bilan har soatda"
 echo "  🔐 Audit:    Dushanba 12:30 → $SECURITY_SCRIPT_PATH"
 echo "  📋 Log:      tail -f $LOG_FILE"
 echo "  🔔 Monitor:  $MONITOR_SCRIPT"
